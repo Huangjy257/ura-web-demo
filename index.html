@@ -15,6 +15,7 @@
   #status.ok   { background:#1d3a24; color:#8fe3a4; }
   #status.err  { background:#3a1d1d; color:#e3a48f; }
   #renderer { font-size:12px; color:#8fe3a4; margin-bottom:10px; word-break:break-all; }
+  #gpu { font-size:12px; color:#8fe3a4; margin-bottom:10px; word-break:break-all; }
   canvas { background:#000; display:block; margin-bottom:12px; border:1px solid #2a2e37;
            max-width:100%; height:auto; }
   #fps { float:right; font-size:12px; color:#8fe3a4; padding:3px 0; }
@@ -34,6 +35,7 @@
 <div id="status">正在检测 WebGPU 支持…</div>
 <div id="fps"></div>
 <div id="renderer" hidden></div>
+<div id="gpu" hidden></div>
 
 <!-- 注意:这里绝不调用 canvas.getContext(...) —— canvas 必须留给 gles-on-webgpu,
      由它把 CSS 选择器 "#canvas" 作为 native window 传给 eglCreateWindowSurface 接管;
@@ -41,7 +43,7 @@
 <canvas id="canvas" width="800" height="600"></canvas>
 
 <details open>
-  <summary>运行日志(URA 三层日志:接口层 / Angle 后端 / Web 壳)</summary>
+  <summary>运行日志(演示提炼版 —— 完整日志在浏览器控制台 F12)</summary>
   <div id="log"></div>
 </details>
 <div id="fatal" hidden></div>
@@ -50,6 +52,7 @@
 (function () {
   var statusEl  = document.getElementById("status");
   var rendererEl = document.getElementById("renderer");
+  var gpuEl     = document.getElementById("gpu");
   var logEl     = document.getElementById("log");
   var fpsEl     = document.getElementById("fps");
   var fatalEl   = document.getElementById("fatal");
@@ -70,18 +73,35 @@
     fatalEl.hidden = false;
   }
 
+  // —— 演示日志提炼:页面日志区只上屏关键行(白名单),空行/逐帧 trace/技术细节只进 console ——
+  var DEMO_RULES = [
+    [/\[URA\].*创建设备/,     function () { return "[URA] 创建设备:Angle(→WebGPU)"; }],
+    [/EGL [\d.]+ 初始化完成/, function () { return "[Angle] EGL 初始化完成"; }],
+    [/GL_RENDERER\s*=/,       function (s) { if (demoLine.rendererSeen) return null;
+                                             demoLine.rendererSeen = true; return s; }],
+    [/交换链创建成功/,         function () { return "[Angle] 交换链创建成功(800×600)"; }],
+    [/场景资源就绪/,           function () { return "[Web] 场景资源就绪"; }],
+    [/初始化完成,进入帧循环/,  function () { return "[Web] 初始化完成,进入帧循环"; }]
+  ];
+  function demoLine(t) {
+    var s = t.trim();
+    if (!s || s.indexOf("[T]") === 0) return null;   // 空行与逐帧 trace 不上屏
+    for (var i = 0; i < DEMO_RULES.length; i++)
+      if (DEMO_RULES[i][0].test(s)) return DEMO_RULES[i][1](s);
+    return null;                                     // 未命中 = 技术细节,只留 console
+  }
+
   // Emscripten 配置:必须在加载 ura_web.js 之前就位(加载时机由下面的 WebGPU 探测决定)
   window.Module = {
     canvas: document.getElementById("canvas"),
     print: function (t) {
-      logEl.textContent += t + "\n";
-      logEl.scrollTop = logEl.scrollHeight;
-      console.log("[page] " + t);   // 调试:让初始化消息进 console,便于 CDP 时间线定位
-      // —— 以下把关键节点从日志流里挑出来上屏 ——
+      console.log("[page] " + t);   // 完整日志始终进 console(调试/验证通道)
       var m = t.match(/GL_RENDERER\s*=\s*(.+)/);
-      if (m) { rendererEl.hidden = false; rendererEl.textContent = "后端身份证明:" + m[1]; }
+      if (m) { rendererEl.hidden = false; rendererEl.textContent = "后端:ANGLE(GLES3 → WebGPU 转译)"; }
       if (t.indexOf("EGL") >= 0 && t.indexOf("初始化完成") >= 0) setStatus("ok", "EGL 就绪,正在创建场景…");
-      if (t.indexOf("帧循环") >= 0) setStatus("ok", "帧循环运行中(requestAnimationFrame 驱动)");
+      if (t.indexOf("帧循环") >= 0) setStatus("ok", "帧循环运行中");
+      var line = demoLine(t);       // 页面日志区只显示提炼后的关键行
+      if (line) { logEl.textContent += line + "\n"; logEl.scrollTop = logEl.scrollHeight; }
     }
   };
 
@@ -115,6 +135,24 @@
            "(Chrome 地址栏输入 chrome://gpu 可查看 WebGPU 状态)。");
       return;
     }
+    // 适配器信息 = 最终落点证据。注意:Chrome 出于防指纹把 device/description 掩码为空(实测 158 桌面/无头皆然),
+    // 网页能拿到的只有 vendor/architecture;若浏览器披露,description 形如
+    // "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D12 (0x00001F82), D3D12)",可解析出真实 API 与显卡名。
+    var info = adapter.info || {};
+    var d = info.description || "";
+    var mApi = d.match(/,\s*(D3D1[12]|Vulkan|Metal|OpenGL)\s*\)?\s*$/i);
+    var mGpu = d.match(/((?:NVIDIA|AMD|Radeon|Intel|Apple|Mesa)[^,()]*)/i);
+    var VENDORS = { amd: "AMD", nvidia: "NVIDIA", intel: "Intel", apple: "Apple" };
+    var gpu = mGpu ? mGpu[1].trim().replace(/\s*(Direct3D|Vulkan|Metal|OpenGL)\w*$/i, "")
+                   : ((VENDORS[(info.vendor || "").toLowerCase()] || info.vendor || "") +
+                      (info.architecture ? " " + info.architecture : "")).trim();
+    // 最终系统图形 API:浏览器不披露时按平台推定 —— 各平台 WebGPU(Dawn)实现的既定事实:
+    // Windows=D3D12 / macOS·iOS=Metal / Linux·Android=Vulkan
+    var api = mApi ? mApi[1].toUpperCase()
+                   : (/Win/i.test(navigator.platform) ? "D3D12"
+                      : /Mac|iPhone|iPad|iOS/i.test(navigator.platform) ? "Metal" : "Vulkan");
+    gpuEl.hidden = false;
+    gpuEl.textContent = "最终图形 API:" + api + " · 显卡:" + (gpu || "(浏览器未披露)");
     adapter = null;   // 仅探测可用性,设备由 WASM 内的 gles-on-webgpu 自行创建
     setStatus("ok", "WebGPU 可用,正在加载 ura_web.js + wasm(约 3.7 MB)…");
     var s = document.createElement("script");

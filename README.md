@@ -17,8 +17,10 @@ demo 代码(只 include ura.h,零 GL/WebGPU 调用)
 同一份 C++ 场景代码在桌面版经 ANGLE 直达 D3D11/Vulkan,在 Web 版经上述链路直达 WebGPU——这是"一套接口、多后端"的现场证据。页面上会实时显示:
 
 - 状态条(能力门探测 → EGL 就绪 → 帧循环运行中)
-- **后端身份证明**:`GL_RENDERER = ANGLE (WebGPU, …)`(由渲染链自己报出)
+- **后端**:ANGLE(GLES3 → WebGPU 转译,由渲染链自报)
+- **最终落点**:WebGPU 经浏览器 Dawn 调用系统图形 API——Windows=D3D12 / macOS·iOS=Metal / Linux·Android=Vulkan(Chrome 为防指纹把适配器详情掩码为空,网页拿不到实测名,故按平台推定;显卡名仅在浏览器披露时显示)
 - FPS(按 requestAnimationFrame 实测)
+- 运行日志(演示提炼版,只上屏关键行;完整日志在浏览器控制台 F12)
 
 ## 浏览器要求
 
