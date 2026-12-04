@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>URA Web 演示 — WASM + gles-on-webgpu → WebGPU</title>
+<link rel="icon" href="data:,"><!-- 避免 favicon 404 噪音 -->
+<style>
+  body { font-family: Consolas, "Courier New", monospace; background:#16181d; color:#d8dce4;
+         margin:0; padding:16px; max-width:840px; margin-inline:auto; }
+  h1 { font-size:18px; margin:0 0 2px; }
+  .sub { font-size:12px; color:#8b93a3; margin-bottom:12px; }
+  #status { display:inline-block; font-size:12px; padding:3px 10px; border-radius:3px;
+            background:#2a2e37; color:#d8dce4; margin-bottom:6px; }
+  #status.ok   { background:#1d3a24; color:#8fe3a4; }
+  #status.err  { background:#3a1d1d; color:#e3a48f; }
+  #renderer { font-size:12px; color:#8fe3a4; margin-bottom:10px; word-break:break-all; }
+  canvas { background:#000; display:block; margin-bottom:12px; border:1px solid #2a2e37;
+           max-width:100%; height:auto; }
+  #fps { float:right; font-size:12px; color:#8fe3a4; padding:3px 0; }
+  details { border-top:1px solid #2a2e37; padding-top:8px; }
+  summary { font-size:12px; color:#8b93a3; cursor:pointer; }
+  #log { white-space:pre-wrap; font-size:12px; line-height:1.5; max-height:42vh; overflow:auto;
+         padding-top:6px; }
+  #fatal { margin-top:12px; padding:12px; border:1px solid #5c2a2a; background:#241416;
+           font-size:13px; line-height:1.7; }
+  #fatal b { color:#e3a48f; }
+  #fatal a { color:#7ab0ff; }
+</style>
+</head>
+<body>
+<h1>URA Web 演示</h1>
+<div class="sub">统一渲染抽象层(URA) · WASM + gles-on-webgpu 转译 → WebGPU → 浏览器 Dawn → D3D12 / Metal / Vulkan</div>
+<div id="status">正在检测 WebGPU 支持…</div>
+<div id="fps"></div>
+<div id="renderer" hidden></div>
+
+<!-- 注意:这里绝不调用 canvas.getContext(...) —— canvas 必须留给 gles-on-webgpu,
+     由它把 CSS 选择器 "#canvas" 作为 native window 传给 eglCreateWindowSurface 接管;
+     抢先拿了 WebGL/2D 上下文,WebGPU 表面就建不出来了(上游实测结论) -->
+<canvas id="canvas" width="800" height="600"></canvas>
+
+<details open>
+  <summary>运行日志(URA 三层日志:接口层 / Angle 后端 / Web 壳)</summary>
+  <div id="log"></div>
+</details>
+<div id="fatal" hidden></div>
+
+<script>
+(function () {
+  var statusEl  = document.getElementById("status");
+  var rendererEl = document.getElementById("renderer");
+  var logEl     = document.getElementById("log");
+  var fpsEl     = document.getElementById("fps");
+  var fatalEl   = document.getElementById("fatal");
+  var frames = 0, lastT = performance.now();
+
+  // FPS 表:在 ura_web.js 加载前包一层 requestAnimationFrame,Emscripten 帧循环每帧恰好回调一次
+  // (不能靠 [T] F 日志计数——当前 wasm 只对前 3 帧打 trace,之后日志静默)
+  var raf = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = function (cb) {
+    return raf(function (t) { frames++; cb(t); });
+  };
+
+  function setStatus(cls, text) { statusEl.className = cls; statusEl.textContent = text; }
+
+  function fail(html) {
+    setStatus("err", "无法运行");
+    fatalEl.innerHTML = html;
+    fatalEl.hidden = false;
+  }
+
+  // Emscripten 配置:必须在加载 ura_web.js 之前就位(加载时机由下面的 WebGPU 探测决定)
+  window.Module = {
+    canvas: document.getElementById("canvas"),
+    print: function (t) {
+      logEl.textContent += t + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+      console.log("[page] " + t);   // 调试:让初始化消息进 console,便于 CDP 时间线定位
+      // —— 以下把关键节点从日志流里挑出来上屏 ——
+      var m = t.match(/GL_RENDERER\s*=\s*(.+)/);
+      if (m) { rendererEl.hidden = false; rendererEl.textContent = "后端身份证明:" + m[1]; }
+      if (t.indexOf("EGL") >= 0 && t.indexOf("初始化完成") >= 0) setStatus("ok", "EGL 就绪,正在创建场景…");
+      if (t.indexOf("帧循环") >= 0) setStatus("ok", "帧循环运行中(requestAnimationFrame 驱动)");
+    }
+  };
+
+  // FPS 表:由上面 rAF 计数驱动,每秒结算一次
+  setInterval(function () {
+    var now = performance.now(), dt = (now - lastT) / 1000;
+    if (dt >= 1) { fpsEl.textContent = Math.round(frames / dt) + " FPS"; frames = 0; lastT = now; }
+  }, 1000);
+
+  // 未捕获异常也进日志区,别让页面静默死掉
+  window.addEventListener("error", function (e) {
+    logEl.textContent += "[js-error] " + e.message + "\n";
+  });
+  window.addEventListener("unhandledrejection", function (e) {
+    logEl.textContent += "[js-reject] " + e.reason + "\n";
+  });
+
+  // —— WebGPU 能力门(只探测、不降级;不满足时给出明确原因) ——
+  if (!navigator.gpu) {
+    fail("<b>此浏览器没有 WebGPU(navigator.gpu 不存在)。</b><br>" +
+         "请改用 Chrome/Edge 113+(Windows·macOS·Android 121+)或 Safari 26+(macOS·iOS)打开;" +
+         "Firefox 稳定版目前仅 Windows 支持。<br>" +
+         "另:WebGPU 仅在安全上下文可用 —— 本地开发用 http://127.0.0.1 或 localhost," +
+         "公网访问必须是 HTTPS。");
+    return;
+  }
+  navigator.gpu.requestAdapter().then(function (adapter) {
+    if (!adapter) {
+      fail("<b>WebGPU 接口存在,但拿不到 GPU 适配器。</b><br>" +
+           "常见原因:显卡/驱动过旧被浏览器列入黑名单,或硬件加速被关闭" +
+           "(Chrome 地址栏输入 chrome://gpu 可查看 WebGPU 状态)。");
+      return;
+    }
+    adapter = null;   // 仅探测可用性,设备由 WASM 内的 gles-on-webgpu 自行创建
+    setStatus("ok", "WebGPU 可用,正在加载 ura_web.js + wasm(约 3.7 MB)…");
+    var s = document.createElement("script");
+    s.src = "ura_web.js";
+    s.onerror = function () {
+      var local = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+      fail("<b>ura_web.js 加载失败。</b><br>" + (local
+        ? "请确认本地静态服务已启动(python -m http.server 8000 --directory D:\\dev\\ura\\web)。"
+        : "请刷新重试;若持续失败请检查网络。"));
+    };
+    document.body.appendChild(s);
+  }).catch(function (e) {
+    fail("<b>WebGPU 适配器探测异常:</b>" + e);
+  });
+})();
+</script>
+</body>
+</html>
